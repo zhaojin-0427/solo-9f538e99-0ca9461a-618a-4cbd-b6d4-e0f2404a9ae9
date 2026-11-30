@@ -46,12 +46,26 @@
   .fault-box > div { min-width:160px; }
   code { background:#f0f2ee; padding:1px 5px; border-radius:4px; }
   .timeline-settled { color:var(--muted); }
+  .badge-ok { background:#e8f5e9; color:var(--green); }
+  .badge-bad { background:#fdecea; color:var(--red); }
+  .badge-warn2 { background:#fff4e0; color:var(--amber); }
+  .drill-grid { display:grid; grid-template-columns:repeat(8,1fr); gap:8px; align-items:center; }
+  .drill-grid input[type="text"], .drill-grid select { padding:5px 7px; }
+  .check-cell { text-align:center; }
+  .check-cell input { width:auto; }
+  details { border:1px dashed var(--line); border-radius:8px; padding:10px 12px; margin-top:12px; }
+  details summary { cursor:pointer; font-size:13px; color:var(--muted); }
+  .verdict-list { margin:8px 0 0; padding-left:18px; font-size:13px; }
+  .verdict-list li { margin-bottom:4px; }
+  .tag-open { color:var(--green); font-weight:600; }
+  .tag-closed { color:var(--red); font-weight:600; }
+  .tag-stuck { color:var(--amber); font-weight:600; }
 </style>
 </head>
 <body>
 <header>
   <h1>缺水日分区灌溉调度系统</h1>
-  <p>按分钟推进 · 供水上限约束 · 优先级排程 · 阀门故障按实结算并自动重排 · SQLite 持久化，重启续跑</p>
+  <p>按分钟推进 · 供水上限约束 · 优先级排程 · 阀门故障按实结算并自动重排 · 检修演练双向连通核对 · SQLite 持久化，重启续跑</p>
 </header>
 <main>
   {% with messages = get_flashed_messages(with_categories=true) %}
@@ -168,7 +182,223 @@
   </section>
 
   <section class="card">
-    <h2>④ 分钟级计划 / 实灌时间线</h2>
+    <h2>④ 检修演练：接头拆检阀位核对（建议仅供操作参考）</h2>
+    <p class="muted">
+      录入水泵节点、待拆接头节点与管段两端（最多 24 段，其中带阀管段最多 12 段）；
+      把分区绑定到管网节点并勾选须保供分区。系统用双向连通判断供水：带阀管段只在阀门打开时连通。
+      每次登记后按现场阀位重新核对——只有<b>全部须保供分区通泵、接头与泵隔绝、
+      且任一关闭阀意外打开接头仍隔绝</b>，才判为可拆检。
+    </p>
+
+    {% if not d.drill %}
+    <form method="post" action="{{ url_for('drill_setup') }}">
+      <div class="grid" style="grid-template-columns:repeat(2,1fr); max-width:560px;">
+        <div>
+          <label>水泵所在节点</label>
+          <input name="pump_node" required placeholder="如 P">
+        </div>
+        <div>
+          <label>待拆接头所在节点</label>
+          <input name="joint_node" required placeholder="如 J">
+        </div>
+      </div>
+
+      <h3 style="font-size:14px; margin:14px 0 6px;">管段（留空整行表示不使用；勾选“带阀”后该行才参与阀位登记）</h3>
+      <table>
+        <tr><th style="width:56px;">段号</th><th>端点 A</th><th>端点 B</th>
+            <th style="width:90px;">带阀</th></tr>
+        {% for i in range(24) %}
+        <tr>
+          <td>{{ i + 1 }}</td>
+          <td><input name="seg_node_a" placeholder="节点名"></td>
+          <td><input name="seg_node_b" placeholder="节点名"></td>
+          <td class="check-cell"><input type="checkbox" name="seg_has_valve"></td>
+        </tr>
+        {% endfor %}
+      </table>
+
+      <h3 style="font-size:14px; margin:14px 0 6px;">分区绑定（可不绑；勾选须保供的分区必须绑定节点）</h3>
+      <table>
+        <tr><th style="width:60px;">#</th><th>分区</th><th>绑定管网节点</th><th style="width:110px;">须保供</th></tr>
+        {% for z in d.zones %}
+        <tr>
+          <td>{{ z.id }}</td>
+          <td>{{ z.name }}</td>
+          <td><input name="zone_node" placeholder="节点名，留空=不绑定"></td>
+          <td class="check-cell">
+            <input type="checkbox" name="zone_must" value="{{ z.id }}">
+          </td>
+        </tr>
+        {% endfor %}
+      </table>
+      <button class="btn-primary" type="submit" style="margin-top:12px;">保存演练配置</button>
+    </form>
+
+    {% else %}
+    {% set ev = d.drill.evaluation %}
+    {% set ad = d.drill.advice %}
+    <div class="stat" style="margin-bottom:10px;">
+      <div>水泵节点：<b>{{ d.drill.config.pump_node }}</b></div>
+      <div>待拆接头：<b>{{ d.drill.config.joint_node }}</b></div>
+      <div>管段：<b>{{ d.drill.segments|length }}</b> 段 · 带阀 <b>{{ d.drill.valve_count }}</b> 只</div>
+      <div>核对结论：
+        {% if ev.feasible %}<span class="badge badge-ok">可拆检</span>
+        {% else %}<span class="badge badge-bad">不可拆检</span>{% endif %}
+      </div>
+    </div>
+
+    <ul class="verdict-list">
+      <li>① 须保供分区供水：
+        {% if ev.supply_ok %}<span class="badge badge-ok">全部通泵</span>
+        {% else %}<span class="badge badge-bad">供水中断</span>
+          {% for uz in ev.unreachable_zones %}
+            {{ uz.zone_name }}（节点 {{ uz.node }}）{% if not loop.last %}、{% endif %}
+          {% endfor %}
+        {% endif %}
+      </li>
+      <li>② 接头与泵隔绝：
+        {% if ev.isolation_ok %}<span class="badge badge-ok">已隔绝</span>
+          <span class="muted">泵到接头每条通路至少隔着 {{ ev.min_closed_valve_path }} 道关闭阀</span>
+        {% else %}<span class="badge badge-bad">仍连通</span>
+          <span class="muted">当前阀位下存在泵到接头的通路，禁止拆检</span>{% endif %}
+      </li>
+      <li>③ 单阀失效安全（任一关闭阀意外打开仍隔绝）：
+        {% if ev.single_failure_ok %}<span class="badge badge-ok">满足</span>
+        {% else %}<span class="badge badge-bad">不满足</span>
+          {% if ev.critical_valves %}
+            <span class="muted">关键阀（单独打开即通泵）：管段
+              {{ ev.critical_valves | join('、') }}</span>
+          {% endif %}
+        {% endif %}
+      </li>
+    </ul>
+
+    <form method="post" action="{{ url_for('drill_valves') }}" style="margin-top:12px;">
+      <table>
+        <tr><th style="width:56px;">段号</th><th>管段</th><th style="width:200px;">现场阀位</th>
+            <th style="width:110px;">阀卡住</th><th>建议阀位</th></tr>
+        {% for seg in d.drill.segments %}
+        <tr>
+          <td>{{ seg.id }}</td>
+          <td>{{ seg.node_a }} — {{ seg.node_b }}
+            {% if not seg.has_valve %}<span class="muted">（无阀，常通）</span>{% endif %}
+          </td>
+          {% if seg.has_valve %}
+          <td>
+            <input type="hidden" name="segment_id" value="{{ seg.id }}">
+            {% if seg.stuck %}
+            {# 卡住的阀不可扳动：隐藏字段固定提交当前阀位，页面只读展示 #}
+            <input type="hidden" name="valve_{{ seg.id }}"
+                   value="{{ 'open' if seg.is_open else 'close' }}">
+            <span class="{{ 'tag-open' if seg.is_open else 'tag-closed' }}">
+              {{ '打开（卡死）' if seg.is_open else '关闭（卡死）' }}</span>
+            {% else %}
+            <label style="display:inline; margin-right:10px;">
+              <input style="width:auto;" type="radio" name="valve_{{ seg.id }}"
+                     value="open" {% if seg.is_open %}checked{% endif %}> 开</label>
+            <label style="display:inline;">
+              <input style="width:auto;" type="radio" name="valve_{{ seg.id }}"
+                     value="close" {% if not seg.is_open %}checked{% endif %}> 关</label>
+            {% endif %}
+          </td>
+          <td class="check-cell">
+            <input style="width:auto;" type="checkbox" name="valve_{{ seg.id }}_stuck"
+                   {% if seg.stuck %}checked{% endif %}>
+            {% if seg.stuck %}<div class="tag-stuck" style="font-size:12px;">已卡住</div>{% endif %}
+          </td>
+          <td>
+            {% if ad.solvable %}
+              {% set act = d.drill.suggested_actions | selectattr('segment_id','equalto',seg.id) | first %}
+              {% if act.changed %}
+                <span class="badge badge-warn2">改为{% if act.to_open %}<span class="tag-open">开</span>{% else %}<span class="tag-closed">关</span>{% endif %}（现{% if seg.is_open %}开{% else %}关{% endif %}）</span>
+              {% else %}<span class="muted">维持{% if seg.is_open %}开{% else %}关{% endif %}</span>{% endif %}
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          {% else %}
+          <td colspan="3" class="muted">无阀管段，始终连通</td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+      </table>
+      <button class="btn-primary" type="submit" style="margin-top:10px;">登记现场阀位并重新核对</button>
+    </form>
+
+    {% if ad.solvable %}
+      <div style="margin-top:12px;">
+        {% if ad.changes == 0 %}
+          <span class="badge badge-ok">现场阀位已是合格阀位，无需改动</span>
+        {% else %}
+          <span class="badge badge-warn2">最少改阀建议：改动 {{ ad.changes }} 只阀即可合格（卡住的阀不动）</span>
+          <form method="post" action="{{ url_for('drill_apply') }}" style="display:inline; margin-left:10px;">
+            <button class="btn-ghost" type="submit"
+              onclick="return confirm('将把建议阀位写入登记（卡住的阀保持不动），现场操作前请人工复核。确认？');">
+              套用建议到登记表
+            </button>
+          </form>
+        {% endif %}
+      </div>
+    {% else %}
+      <div class="flash error" style="margin-top:12px;">
+        <b>无合格阀位，原因如下（已登记阀位全部保留）：</b>
+        <ul class="verdict-list" style="margin-bottom:0;">
+          {% for reason in ad.reasons %}<li>{{ reason }}</li>{% endfor %}
+        </ul>
+      </div>
+    {% endif %}
+
+    <p class="muted" style="margin-top:10px;">
+      当前泵可达节点：{% for n in ev.reachable_nodes %}<code>{{ n }}</code>{% if not loop.last %}、{% endif %}{% else %}<span>无</span>{% endfor %}
+    </p>
+
+    <details>
+      <summary>修改演练管网 / 泵 / 接头 / 分区绑定（重新保存会按段号沿用已登记阀位）</summary>
+      <form method="post" action="{{ url_for('drill_setup') }}" style="margin-top:10px;">
+        <div class="grid" style="grid-template-columns:repeat(2,1fr); max-width:560px;">
+          <div>
+            <label>水泵所在节点</label>
+            <input name="pump_node" required value="{{ d.drill.config.pump_node }}">
+          </div>
+          <div>
+            <label>待拆接头所在节点</label>
+            <input name="joint_node" required value="{{ d.drill.config.joint_node }}">
+          </div>
+        </div>
+        <table style="margin-top:10px;">
+          <tr><th style="width:56px;">段号</th><th>端点 A</th><th>端点 B</th><th style="width:90px;">带阀</th></tr>
+          {% for i in range(24) %}
+          {% set seg = d.drill.segments[i] if i < d.drill.segments|length else none %}
+          <tr>
+            <td>{{ i + 1 }}</td>
+            <td><input name="seg_node_a" value="{{ seg.node_a if seg else '' }}"></td>
+            <td><input name="seg_node_b" value="{{ seg.node_b if seg else '' }}"></td>
+            <td class="check-cell">
+              <input type="checkbox" name="seg_has_valve" {% if seg and seg.has_valve %}checked{% endif %}>
+            </td>
+          </tr>
+          {% endfor %}
+        </table>
+        <table style="margin-top:10px;">
+          <tr><th style="width:60px;">#</th><th>分区</th><th>绑定管网节点</th><th style="width:110px;">须保供</th></tr>
+          {% for zb in d.drill.zone_bindings %}
+          <tr>
+            <td>{{ zb.zone_id }}</td>
+            <td>{{ zb.zone_name }}</td>
+            <td><input name="zone_node" value="{{ zb.node }}"></td>
+            <td class="check-cell">
+              <input type="checkbox" name="zone_must" value="{{ zb.zone_id }}"
+                     {% if zb.must_supply %}checked{% endif %}>
+            </td>
+          </tr>
+          {% endfor %}
+        </table>
+        <button class="btn-ghost" type="submit" style="margin-top:10px;">重新保存演练配置</button>
+      </form>
+    </details>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>⑤ 分钟级计划 / 实灌时间线</h2>
     <table>
       <tr><th>分钟</th><th>计划阀门（水量 L）</th><th>实灌结算（水量 L）</th><th>状态</th></tr>
       {% for t in d.timeline %}
@@ -197,7 +427,7 @@
   </section>
 
   <section class="card">
-    <h2>⑤ 事件记录（最近 30 条）</h2>
+    <h2>⑥ 事件记录（最近 30 条）</h2>
     <table>
       <tr><th>分钟</th><th>类型</th><th>内容</th><th>时间</th></tr>
       {% for e in d.events %}

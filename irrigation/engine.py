@@ -16,6 +16,12 @@ import sqlite3
 from typing import List, Optional
 
 from scheduler import plan_all
+from drill import (
+    DrillValidationError,
+    evaluate,
+    recommend,
+    validate_drill_setup,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS config (
@@ -76,6 +82,32 @@ CREATE TABLE IF NOT EXISTS events (
     message TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+-- 检修演练：一次演练一份配置（id 固定 1），随清空灌溉轮次一并清除。
+CREATE TABLE IF NOT EXISTS drill_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    pump_node TEXT NOT NULL,
+    joint_node TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS drill_segments (
+    id INTEGER PRIMARY KEY,
+    node_a TEXT NOT NULL,
+    node_b TEXT NOT NULL,
+    has_valve INTEGER NOT NULL DEFAULT 0,
+    seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drill_valve_states (
+    segment_id INTEGER PRIMARY KEY,
+    is_open INTEGER NOT NULL DEFAULT 1,
+    stuck INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (segment_id) REFERENCES drill_segments(id)
+);
+CREATE TABLE IF NOT EXISTS drill_zone_bindings (
+    zone_id INTEGER PRIMARY KEY,
+    node TEXT NOT NULL DEFAULT '',
+    must_supply INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -118,6 +150,10 @@ def save_configuration(
         DELETE FROM minute_logs;
         DELETE FROM zones;
         DELETE FROM config;
+        DELETE FROM drill_zone_bindings;
+        DELETE FROM drill_valve_states;
+        DELETE FROM drill_segments;
+        DELETE FROM drill_config;
         UPDATE state SET current_minute = 0, in_progress = 0,
                          running = 1, finished = 0, note = '';
         """
@@ -388,11 +424,242 @@ def reset(conn: sqlite3.Connection) -> None:
         DELETE FROM minute_logs;
         DELETE FROM zones;
         DELETE FROM config;
+        DELETE FROM drill_zone_bindings;
+        DELETE FROM drill_valve_states;
+        DELETE FROM drill_segments;
+        DELETE FROM drill_config;
         UPDATE state SET current_minute = 0, in_progress = 0,
                          running = 0, finished = 0, note = '';
         """
     )
     conn.commit()
+
+
+# --------------------------------------------------------------------------- #
+# 检修演练持久化
+# --------------------------------------------------------------------------- #
+
+def _load_drill_rows(conn: sqlite3.Connection) -> dict:
+    """读取演练全部原始行（无演练时各字段为空）。"""
+    cfg_row = conn.execute("SELECT * FROM drill_config WHERE id = 1").fetchone()
+    segments = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM drill_segments ORDER BY seq, id"
+        )
+    ]
+    valve_rows = {
+        r["segment_id"]: dict(r)
+        for r in conn.execute("SELECT * FROM drill_valve_states")
+    }
+    for seg in segments:
+        vr = valve_rows.get(seg["id"])
+        seg["is_open"] = vr["is_open"] if vr else 1
+        seg["stuck"] = vr["stuck"] if vr else 0
+    bindings = {
+        r["zone_id"]: dict(r)
+        for r in conn.execute("SELECT * FROM drill_zone_bindings")
+    }
+    return {
+        "config": dict(cfg_row) if cfg_row else None,
+        "segments": segments,
+        "bindings": bindings,
+    }
+
+
+def _drill_view(conn: sqlite3.Connection, zones: List[dict]) -> Optional[dict]:
+    """组装演练视图：原始配置 + 按当前现场阀位核对的结论 + 最少改阀建议。"""
+    rows = _load_drill_rows(conn)
+    if rows["config"] is None:
+        return None
+
+    valve_states = {
+        seg["id"]: seg["is_open"] for seg in rows["segments"] if seg["has_valve"]
+    }
+    stuck_flags = {
+        seg["id"]: seg["stuck"] for seg in rows["segments"] if seg["has_valve"]
+    }
+    zone_bindings = []
+    for z in zones:
+        b = rows["bindings"].get(z["id"])
+        zone_bindings.append(
+            {
+                "zone_id": z["id"],
+                "zone_name": z["name"],
+                "node": (b["node"] if b else "") or "",
+                "must_supply": (b["must_supply"] if b else 0) or 0,
+            }
+        )
+
+    cfg = rows["config"]
+    result = evaluate(
+        rows["segments"], valve_states,
+        cfg["pump_node"], cfg["joint_node"], zone_bindings,
+    )
+    advice = recommend(
+        rows["segments"], valve_states, stuck_flags,
+        cfg["pump_node"], cfg["joint_node"], zone_bindings,
+    )
+    # 建议里标注每只阀相对现场阀位需要怎么动。
+    suggested_actions = []
+    if advice["solvable"]:
+        for seg in rows["segments"]:
+            if not seg["has_valve"]:
+                continue
+            target = advice["suggested_states"][seg["id"]]
+            suggested_actions.append(
+                {
+                    "segment_id": seg["id"],
+                    "from_open": seg["is_open"],
+                    "to_open": target,
+                    "stuck": seg["stuck"],
+                    "changed": target != seg["is_open"],
+                }
+            )
+    return {
+        "config": cfg,
+        "segments": rows["segments"],
+        "zone_bindings": zone_bindings,
+        "valve_count": len(valve_states),
+        "evaluation": result,
+        "advice": advice,
+        "suggested_actions": suggested_actions,
+    }
+
+
+def save_drill_setup(
+    conn: sqlite3.Connection,
+    pump_node: str,
+    joint_node: str,
+    segments: List[dict],
+    bindings: List[dict],
+) -> None:
+    """保存演练录入（泵/接头/管段/分区绑定），并做整体校验。
+
+    重新保存会重建管段；沿用管段序号对应的旧阀位登记，新管段上的阀
+    默认打开、未卡住。分区绑定整体覆盖。
+    """
+    # 先读旧阀位，便于重建后尽量保留园丁已登记的现场状态。
+    old = _load_drill_rows(conn)
+    old_valves = {
+        seg["id"]: (seg["is_open"], seg["stuck"]) for seg in old["segments"]
+    }
+    validate_drill_setup(pump_node, joint_node, segments, bindings)
+
+    conn.executescript(
+        """
+        DELETE FROM drill_zone_bindings;
+        DELETE FROM drill_valve_states;
+        DELETE FROM drill_segments;
+        DELETE FROM drill_config;
+        """
+    )
+    conn.execute(
+        "INSERT INTO drill_config (id, pump_node, joint_node) VALUES (1, ?, ?)",
+        (pump_node.strip(), joint_node.strip()),
+    )
+    for seq, seg in enumerate(segments):
+        conn.execute(
+            "INSERT INTO drill_segments (id, node_a, node_b, has_valve, seq)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (
+                seg["id"], seg["node_a"].strip(), seg["node_b"].strip(),
+                1 if seg["has_valve"] else 0, seq,
+            ),
+        )
+        if seg["has_valve"]:
+            prev = old_valves.get(seg["id"])
+            is_open = prev[0] if prev is not None else 1
+            stuck = prev[1] if prev is not None else 0
+            conn.execute(
+                "INSERT INTO drill_valve_states (segment_id, is_open, stuck)"
+                " VALUES (?, ?, ?)",
+                (seg["id"], is_open, stuck),
+            )
+    for b in bindings:
+        conn.execute(
+            "INSERT INTO drill_zone_bindings (zone_id, node, must_supply)"
+            " VALUES (?, ?, ?)",
+            (
+                b["zone_id"], (b.get("node") or "").strip(),
+                1 if b.get("must_supply") else 0,
+            ),
+        )
+    conn.execute(
+        "INSERT INTO events (minute, zone_id, kind, message) VALUES (0, NULL, ?, ?)",
+        (
+            "drill",
+            f"检修演练配置已保存：泵节点 {pump_node.strip()}，待拆接头 "
+            f"{joint_node.strip()}，管段 {len(segments)} 段（带阀 "
+            f"{sum(1 for s in segments if s['has_valve'])} 段）",
+        ),
+    )
+    conn.commit()
+
+
+def register_valves(conn: sqlite3.Connection, registrations: List[dict]) -> None:
+    """登记一批阀的现场实际状态。
+
+    registrations: [{segment_id, is_open(0/1), stuck(0/1)}]。
+    卡住的阀阀位不可更改；在同一次提交中解除卡住（stuck 1->0）时允许
+    同时登记新阀位。未登记的阀保持原状。
+    无解时由调用方依据视图展示原因，本函数只负责落库，已登记状态保留。
+    """
+    rows = _load_drill_rows(conn)
+    if rows["config"] is None:
+        raise DrillValidationError("请先保存检修演练配置，再登记阀门状态")
+    known = {seg["id"]: seg for seg in rows["segments"] if seg["has_valve"]}
+
+    # 先做整批校验：任一阀不合法则整体拒绝，保证已登记状态不被部分改写。
+    normalized = []
+    for reg in registrations:
+        seg_id = reg["segment_id"]
+        if seg_id not in known:
+            raise DrillValidationError(f"管段 {seg_id} 上没有阀门，无法登记")
+        seg = known[seg_id]
+        is_open = 1 if reg["is_open"] else 0
+        stuck = 1 if reg["stuck"] else 0
+        if seg["stuck"] and stuck and is_open != seg["is_open"]:
+            raise DrillValidationError(
+                f"管段 {seg_id} 的阀卡在"
+                f"{'打开' if seg['is_open'] else '关闭'}位，"
+                "需先解除卡住才能改动阀位"
+            )
+        normalized.append((seg_id, is_open, stuck))
+
+    # 整批通过后再落库（同一次提交解除卡住时允许一并登记新阀位）。
+    for seg_id, is_open, stuck in normalized:
+        conn.execute(
+            "INSERT INTO drill_valve_states (segment_id, is_open, stuck)"
+            " VALUES (?, ?, ?)"
+            " ON CONFLICT(segment_id) DO UPDATE SET"
+            " is_open = excluded.is_open, stuck = excluded.stuck",
+            (seg_id, is_open, stuck),
+        )
+    conn.commit()
+
+
+def apply_drill_advice(conn: sqlite3.Connection) -> dict:
+    """把最少改阀建议套用到现场登记（卡住的阀不动），返回套用摘要。"""
+    rows = _load_drill_rows(conn)
+    if rows["config"] is None:
+        raise DrillValidationError("请先保存检修演练配置")
+    zones = _load_zone_dicts(conn)
+    view = _drill_view(conn, zones)
+    advice = view["advice"]
+    if not advice["solvable"]:
+        raise DrillValidationError("当前无合格阀位建议，无法套用")
+    applied = []
+    for action in view["suggested_actions"]:
+        if action["stuck"] or not action["changed"]:
+            continue
+        conn.execute(
+            "UPDATE drill_valve_states SET is_open = ? WHERE segment_id = ?",
+            (action["to_open"], action["segment_id"]),
+        )
+        applied.append(action["segment_id"])
+    conn.commit()
+    return {"applied": applied, "changes": advice["changes"]}
 
 
 # --------------------------------------------------------------------------- #
@@ -461,4 +728,5 @@ def get_dashboard(conn: sqlite3.Connection) -> dict:
         "timeline": timeline,
         "current_plan": current_plan,
         "events": events,
+        "drill": _drill_view(conn, zones),
     }

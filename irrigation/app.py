@@ -1,4 +1,4 @@
-"""Flask 网页层：配置录入、按分钟推进、故障注入与状态展示。"""
+"""Flask 网页层：配置录入、按分钟推进、故障注入、检修演练与状态展示。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,18 @@ from typing import List
 
 from flask import Flask, flash, g, redirect, render_template, request, url_for
 
-from engine import advance, get_dashboard, get_db, init_db, reset, save_configuration
+from engine import (
+    advance,
+    apply_drill_advice,
+    get_dashboard,
+    get_db,
+    init_db,
+    register_valves,
+    reset,
+    save_configuration,
+    save_drill_setup,
+)
+from drill import MAX_SEGMENTS, MAX_VALVED_SEGMENTS, DrillValidationError
 
 DB_PATH = os.environ.get("IRRIGATION_DB", "/data/irrigation.db")
 
@@ -174,7 +185,127 @@ def fault():
 def reset_route():
     conn = get_conn()
     reset(conn)
-    flash("已清空全部数据，可重新录入配置。", "ok")
+    flash("已清空全部数据（含检修演练），可重新录入配置。", "ok")
+    return redirect(url_for("index"))
+
+
+# --------------------------------------------------------------------------- #
+# 检修演练
+# --------------------------------------------------------------------------- #
+
+def _read_drill_form(conn) -> dict:
+    """解析演练配置表单：泵/接头节点、24 行管段、分区绑定与须保供勾选。"""
+    pump_node = request.form.get("pump_node", "").strip()
+    joint_node = request.form.get("joint_node", "").strip()
+
+    node_a_list = request.form.getlist("seg_node_a")
+    node_b_list = request.form.getlist("seg_node_b")
+    has_valve_list = request.form.getlist("seg_has_valve")  # 勾选值为 "on"
+
+    def cell(values, i):
+        return values[i] if i < len(values) else ""
+
+    segments: List[dict] = []
+    valved_count = 0
+    for i in range(MAX_SEGMENTS):
+        a = cell(node_a_list, i).strip()
+        b = cell(node_b_list, i).strip()
+        if not a and not b:
+            continue  # 空行跳过
+        has_valve = 1 if cell(has_valve_list, i) == "on" else 0
+        valved_count += has_valve
+        segments.append(
+            {"id": i + 1, "node_a": a, "node_b": b, "has_valve": has_valve}
+        )
+    if valved_count > MAX_VALVED_SEGMENTS:
+        raise DrillValidationError(f"带阀管段最多 {MAX_VALVED_SEGMENTS} 段")
+
+    zones = [
+        dict(r) for r in conn.execute("SELECT id, name FROM zones ORDER BY id")
+    ]
+    bound_nodes = request.form.getlist("zone_node")
+    must_supply = set(request.form.getlist("zone_must"))
+    bindings = []
+    for idx, z in enumerate(zones):
+        node = cell(bound_nodes, idx).strip()
+        must = 1 if str(z["id"]) in must_supply else 0
+        if must and not node:
+            raise DrillValidationError(
+                f"分区 {z['name']} 勾选了须保供，但未绑定管网节点"
+            )
+        bindings.append(
+            {"zone_id": z["id"], "node": node, "must_supply": must}
+        )
+
+    return {
+        "pump_node": pump_node,
+        "joint_node": joint_node,
+        "segments": segments,
+        "bindings": bindings,
+    }
+
+
+@app.route("/drill/setup", methods=["POST"])
+def drill_setup():
+    conn = get_conn()
+    cfg = conn.execute("SELECT id FROM config WHERE id = 1").fetchone()
+    if cfg is None:
+        flash("请先录入灌溉配置，再开展检修演练。", "error")
+        return redirect(url_for("index"))
+    try:
+        form = _read_drill_form(conn)
+        save_drill_setup(conn, **form)
+    except (DrillValidationError, ValueError) as exc:
+        flash(f"演练配置未保存：{exc}", "error")
+        return redirect(url_for("index"))
+    flash("检修演练配置已保存，可按现场阀位逐只登记阀门。", "ok")
+    return redirect(url_for("index"))
+
+
+@app.route("/drill/valves", methods=["POST"])
+def drill_valves():
+    """登记全部阀门的现场状态（整表提交；卡住的阀固定当前阀位）。"""
+    conn = get_conn()
+    segment_ids = request.form.getlist("segment_id")
+    registrations = []
+    for raw_id in segment_ids:
+        try:
+            seg_id = int(raw_id)
+        except ValueError:
+            continue
+        prefix = f"valve_{seg_id}"
+        # 单选按钮：open / close；未提交（理论上不会）默认按打开处理。
+        is_open = 1 if request.form.get(prefix) != "close" else 0
+        stuck = 1 if request.form.get(f"{prefix}_stuck") == "on" else 0
+        registrations.append(
+            {"segment_id": seg_id, "is_open": is_open, "stuck": stuck}
+        )
+    try:
+        register_valves(conn, registrations)
+    except DrillValidationError as exc:
+        flash(f"阀门登记未生效：{exc}；其余已登记状态保留。", "error")
+        return redirect(url_for("index"))
+    flash("已按现场阀位重新核对检修条件，结论仅供操作参考。", "ok")
+    return redirect(url_for("index"))
+
+
+@app.route("/drill/apply", methods=["POST"])
+def drill_apply():
+    conn = get_conn()
+    try:
+        summary = apply_drill_advice(conn)
+    except DrillValidationError as exc:
+        flash(f"无法套用建议：{exc}", "error")
+        return redirect(url_for("index"))
+    if not summary["applied"]:
+        flash("现场阀位已与最少改阀建议一致，无需扳动阀门。", "ok")
+    else:
+        flash(
+            f"已套用建议：共需改动 {summary['changes']} 只阀，"
+            f"已更新管段 {', '.join(map(str, summary['applied']))} 的登记阀位，"
+            "请现场核对后再操作。",
+            "ok",
+        )
     return redirect(url_for("index"))
 
 
