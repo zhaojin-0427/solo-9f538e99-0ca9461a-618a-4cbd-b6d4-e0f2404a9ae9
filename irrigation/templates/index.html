@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>社区花园 · 缺水日分区灌溉调度</title>
+<style>
+  :root { --bg:#f4f6f2; --card:#fff; --line:#d9ded4; --green:#2e7d32;
+          --amber:#b26a00; --red:#c62828; --muted:#66706a; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: "PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+         background:var(--bg); color:#1f2a22; }
+  header { background:var(--green); color:#fff; padding:16px 24px; }
+  header h1 { margin:0; font-size:20px; }
+  header p { margin:4px 0 0; opacity:.85; font-size:13px; }
+  main { max-width:1180px; margin:0 auto; padding:20px 24px 60px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px;
+          padding:16px 18px; margin-bottom:18px; }
+  .card h2 { margin:0 0 12px; font-size:16px; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; }
+  th { background:#eef3ec; }
+  .flash { padding:10px 14px; border-radius:8px; margin-bottom:14px; font-size:14px; }
+  .flash.error { background:#fdecea; color:var(--red); border:1px solid #f5c6c2; }
+  .flash.ok { background:#e8f5e9; color:var(--green); border:1px solid #b9dabb; }
+  label { font-size:12px; color:var(--muted); display:block; margin-bottom:3px; }
+  input, select { width:100%; padding:6px 8px; border:1px solid var(--line);
+                  border-radius:6px; font-size:13px; }
+  .grid { display:grid; grid-template-columns:repeat(6,1fr); gap:10px; }
+  .zone-row { border:1px dashed var(--line); border-radius:8px; padding:10px; }
+  button { cursor:pointer; border:none; border-radius:7px; padding:8px 16px;
+           font-size:14px; }
+  .btn-primary { background:var(--green); color:#fff; }
+  .btn-warn { background:var(--amber); color:#fff; }
+  .btn-danger { background:var(--red); color:#fff; }
+  .btn-ghost { background:#eef3ec; color:#1f2a22; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; }
+  .badge-active { background:#e8f5e9; color:var(--green); }
+  .badge-done { background:#e3f2fd; color:#1565c0; }
+  .badge-faulted { background:#fdecea; color:var(--red); }
+  .muted { color:var(--muted); font-size:12px; }
+  .reason { color:var(--amber); font-size:12px; margin-top:4px; }
+  .stat { display:flex; gap:28px; flex-wrap:wrap; font-size:14px; }
+  .stat b { font-size:18px; }
+  .fault-box { display:flex; gap:8px; align-items:end; flex-wrap:wrap; }
+  .fault-box > div { min-width:160px; }
+  code { background:#f0f2ee; padding:1px 5px; border-radius:4px; }
+  .timeline-settled { color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>缺水日分区灌溉调度系统</h1>
+  <p>按分钟推进 · 供水上限约束 · 优先级排程 · 阀门故障按实结算并自动重排 · SQLite 持久化，重启续跑</p>
+</header>
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, msg in messages %}
+      <div class="flash {{ category }}">{{ msg }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  {% if not d.state.running %}
+  <section class="card">
+    <h2>① 录入灌溉配置（最多 6 个分区；留空整行表示不启用）</h2>
+    <form method="post" action="{{ url_for('configure') }}">
+      <div style="margin-bottom:14px; max-width:320px;">
+        <label>水泵每分钟供水上限（L/min）</label>
+        <input name="pump_limit" required inputmode="decimal" placeholder="例如 30">
+      </div>
+      <div class="grid">
+        {% for i in range(6) %}
+        <div class="zone-row">
+          <div style="margin-bottom:8px;"><b>分区 {{ i + 1 }}</b></div>
+          <div style="margin-bottom:8px"><label>名称</label><input name="name" placeholder="如 A 区"></div>
+          <div style="margin-bottom:8px"><label>目标水量（L）</label><input name="target" inputmode="decimal"></div>
+          <div style="margin-bottom:8px"><label>流量（L/min）</label><input name="flow" inputmode="decimal"></div>
+          <div style="margin-bottom:8px"><label>窗口开始（分钟）</label><input name="window_start" inputmode="numeric"></div>
+          <div style="margin-bottom:8px"><label>窗口结束（分钟）</label><input name="window_end" inputmode="numeric"></div>
+          <div style="margin-bottom:8px"><label>优先级（小=高）</label><input name="priority" inputmode="numeric" value="{{ i + 1 }}"></div>
+        </div>
+        {% endfor %}
+      </div>
+      <p class="muted">时间均为相对启动时刻的分钟序号，窗口为闭区间；优先级数字越小越优先，同优先级按分区编号排序并尽量连续供水、减少启停。</p>
+      <button class="btn-primary" type="submit">生成灌溉计划</button>
+    </form>
+  </section>
+  {% else %}
+  <section class="card">
+    <h2>② 运行状态</h2>
+    <div class="stat">
+      <div>当前分钟：<b>{{ d.state.current_minute }}</b></div>
+      <div>水泵上限：<b>{{ d.config.pump_limit }} L/min</b></div>
+      <div>状态：
+        {% if d.state.finished %}<span class="badge badge-done">已结束</span>
+        {% else %}<span class="badge badge-active">运行中</span>{% endif %}
+      </div>
+    </div>
+    {% if d.state.note %}<p class="reason">{{ d.state.note }}</p>{% endif %}
+
+    {% if not d.state.finished %}
+    <h2 style="margin-top:16px;">当前分钟（第 {{ d.state.current_minute }} 分钟）计划阀门</h2>
+    {% if d.current_plan %}
+      <table>
+        <tr><th>分区</th><th>额定流量 L/min</th><th>本分钟计划水量 L</th><th>操作</th></tr>
+        {% for p in d.current_plan %}
+        {% set z = d.zones | selectattr('id','equalto',p.zone_id) | first %}
+        <tr>
+          <td>{{ z.name }}（#{{ z.id }}）</td>
+          <td>{{ p.flow }}</td>
+          <td>{{ p.amount }}</td>
+          <td>
+            <form method="post" action="{{ url_for('fault') }}" class="fault-box">
+              <input type="hidden" name="zone_id" value="{{ p.zone_id }}">
+              <div>
+                <label>故障时实灌量（L，留空=0）</label>
+                <input name="actual_amount" inputmode="decimal" placeholder="0 ~ {{ p.flow }}">
+              </div>
+              <button class="btn-warn" type="submit">阀门故障并结算本分钟</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </table>
+      <form method="post" action="{{ url_for('tick') }}" style="margin-top:12px;">
+        <button class="btn-primary" type="submit">全部正常 · 结算并推进 1 分钟</button>
+      </form>
+    {% else %}
+      <p class="muted">本分钟无阀门开启（空闲分钟）。</p>
+      <form method="post" action="{{ url_for('tick') }}" style="margin-top:8px;">
+        <button class="btn-ghost" type="submit">空转并推进 1 分钟</button>
+      </form>
+    {% endif %}
+    {% endif %}
+
+    <form method="post" action="{{ url_for('reset_route') }}"
+          onsubmit="return confirm('确认清空全部计划与结算记录？');" style="margin-top:16px;">
+      <button class="btn-danger" type="submit">清空并重新录入</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>③ 分区进度与排程结论</h2>
+    <table>
+      <tr>
+        <th>#</th><th>名称</th><th>目标 L</th><th>流量 L/min</th>
+        <th>窗口（分钟）</th><th>优先级</th><th>剩余 L</th><th>累计实灌 L</th><th>状态</th><th>排程说明</th>
+      </tr>
+      {% for z in d.zones %}
+      <tr>
+        <td>{{ z.id }}</td>
+        <td>{{ z.name }}</td>
+        <td>{{ z.target }}</td>
+        <td>{{ z.flow }}</td>
+        <td>{{ z.window_start }} ~ {{ z.window_end }}</td>
+        <td>{{ z.priority }}</td>
+        <td>{{ z.remaining }}</td>
+        <td>{{ z.actual_total }}</td>
+        <td><span class="badge badge-{{ z.status }}">
+          {{ {'active':'运行中','done':'已完成','faulted':'故障'}[z.status] }}</span></td>
+        <td>
+          {% if z.plan_feasible %}<span class="muted">计划 {{ z.planned_amount }} L 可安排</span>
+          {% else %}<span class="reason">{{ z.plan_reason }}</span>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>④ 分钟级计划 / 实灌时间线</h2>
+    <table>
+      <tr><th>分钟</th><th>计划阀门（水量 L）</th><th>实灌结算（水量 L）</th><th>状态</th></tr>
+      {% for t in d.timeline %}
+      <tr class="{{ 'timeline-settled' if t.settled else '' }}">
+        <td>{{ t.minute }}</td>
+        <td>
+          {% for p in t.plan %}
+            {% set z = d.zones | selectattr('id','equalto',p.zone_id) | first %}
+            {{ z.name }}:{{ p.amount }}{% if not loop.last %}；{% endif %}
+          {% endfor %}
+        </td>
+        <td>
+          {% for log in t.logs %}
+            {% set z = d.zones | selectattr('id','equalto',log.zone_id) | first %}
+            {{ z.name }}:{{ log.actual_amount }}
+            {% if log.faulted %}<span class="badge badge-faulted">故障</span>{% endif %}
+            {% if not loop.last %}；{% endif %}
+          {% else %}<span class="muted">—</span>{% endfor %}
+        </td>
+        <td>{% if t.settled %}已结算（不可重算）{% else %}待执行{% endif %}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">暂无计划</td></tr>
+      {% endfor %}
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>⑤ 事件记录（最近 30 条）</h2>
+    <table>
+      <tr><th>分钟</th><th>类型</th><th>内容</th><th>时间</th></tr>
+      {% for e in d.events %}
+      <tr>
+        <td>{{ e.minute }}</td>
+        <td>{{ e.kind }}</td>
+        <td>{{ e.message }}</td>
+        <td class="muted">{{ e.created_at }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">暂无事件</td></tr>
+      {% endfor %}
+    </table>
+  </section>
+  {% endif %}
+</main>
+</body>
+</html>

@@ -1,0 +1,22 @@
+services:
+  irrigation:
+    build: .
+    image: community-garden-irrigation:latest
+    container_name: community-garden-irrigation
+    ports:
+      - "5000:5000"
+    volumes:
+      # SQLite 数据文件持久化到命名卷，容器重启后可继续未完成的灌溉
+      - irrigation-data:/data
+    environment:
+      IRRIGATION_DB: /data/irrigation.db
+      SECRET_KEY: change-me-in-production
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/', timeout=5)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  irrigation-data:
